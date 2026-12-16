@@ -1,0 +1,148 @@
+name: Codebase Delta Evaluation
+
+on:
+  push:
+    branches-ignore:
+      - gh-pages
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Base commit SHA or git ref (earlier state)"
+        required: false
+        default: "HEAD~1"
+        type: string
+      head_ref:
+        description: "Head commit SHA or git ref (present state)"
+        required: false
+        default: "HEAD"
+        type: string
+      fail_on_blocker:
+        description: "Fail workflow when verdict is FAIL (blocker/critical push issues)"
+        required: false
+        default: false
+        type: boolean
+      model:
+        description: "LLM model identifier when API secret is configured"
+        required: false
+        default: "gemini-2.5-flash"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codebase-delta-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evaluate-delta:
+    name: Evaluate Codebase Delta
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout full repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve base and head refs safely
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BASE: ${{ inputs.base_ref }}
+          INPUT_HEAD: ${{ inputs.head_ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_AFTER: ${{ github.event.after }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            BASE_REF="${INPUT_BASE:-HEAD~1}"
+            HEAD_REF="${INPUT_HEAD:-HEAD}"
+          else
+            BASE_REF="${EVENT_BEFORE:-0000000000000000000000000000000000000000}"
+            HEAD_REF="${EVENT_AFTER:-$GITHUB_SHA_VAL}"
+          fi
+          echo "BASE_REF=${BASE_REF}" >> "$GITHUB_ENV"
+          echo "HEAD_REF=${HEAD_REF}" >> "$GITHUB_ENV"
+
+      - name: Optional project dependency bootstrap
+        if: vars.EVAL_INSTALL_DEPS == 'true'
+        continue-on-error: true
+        run: |
+          if [ -f "requirements.txt" ]; then
+            python3 -m pip install --user -r requirements.txt
+          elif [ -f "pyproject.toml" ]; then
+            python3 -m pip install --user .
+          fi
+          if [ -f "package-lock.json" ] && command -v npm >/dev/null 2>&1; then
+            npm ci --ignore-scripts
+          fi
+
+      - name: Extract redacted codebase delta
+        run: |
+          python3 .agents/skills/codebase-delta-evaluator/scripts/extract_delta.py \
+            --repo . \
+            --base-sha "$BASE_REF" \
+            --head-sha "$HEAD_REF" \
+            --out artifacts/delta-context.json
+
+      - name: Run repository verification checks
+        env:
+          EVAL_TEST_CMD: ${{ vars.EVAL_TEST_CMD }}
+          EVAL_LINT_CMD: ${{ vars.EVAL_LINT_CMD }}
+          EVAL_BUILD_CMD: ${{ vars.EVAL_BUILD_CMD }}
+        run: |
+          python3 .agents/skills/codebase-delta-evaluator/scripts/run_repo_checks.py \
+            --repo . \
+            --out artifacts/repo-checks.json
+
+      - name: Run agentic codebase delta evaluator
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          GEMINI_MODEL: ${{ inputs.model || vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+        run: |
+          python3 .agents/skills/codebase-delta-evaluator/scripts/evaluate_delta.py \
+            --repo . \
+            --delta-json artifacts/delta-context.json \
+            --checks-json artifacts/repo-checks.json \
+            --out-dir artifacts \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codebase-delta-eval-${{ github.run_id }}
+          path: artifacts/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Enforce optional blocker gate
+        env:
+          INPUT_FAIL_ON_BLOCKER: ${{ inputs.fail_on_blocker }}
+          VAR_FAIL_ON_BLOCKER: ${{ vars.EVAL_FAIL_ON_BLOCKER }}
+        run: |
+          if [ "$INPUT_FAIL_ON_BLOCKER" = "true" ] || [ "$VAR_FAIL_ON_BLOCKER" = "true" ]; then
+            python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report_path = Path("artifacts/codebase-eval-report.json")
+          if not report_path.exists():
+            print("Missing evaluation report JSON", file=sys.stderr)
+            sys.exit(1)
+          data = json.loads(report_path.read_text(encoding="utf-8"))
+          if data.get("verdict") == "FAIL":
+            print("Codebase delta evaluation returned FAIL with blocker/critical push findings.", file=sys.stderr)
+            sys.exit(2)
+          PY
+          fi
